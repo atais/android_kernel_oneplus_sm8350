@@ -24,7 +24,6 @@
 #include <media/v4l2-dev.h>
 #include <media/v4l2-event.h>
 
-#include "u_uvc.h"
 #include "uvc.h"
 #include "uvc_configfs.h"
 #include "uvc_v4l2.h"
@@ -393,7 +392,16 @@ uvc_function_disconnect(struct uvc_device *uvc)
 {
 	int ret;
 
-	if ((ret = usb_function_deactivate(&uvc->func)) < 0)
+	mutex_lock(&uvc->lock);
+	if (uvc->func_unbound) {
+		dev_dbg(&uvc->vdev.dev, "skipping function deactivate (unbound)\n");
+		mutex_unlock(&uvc->lock);
+		return;
+	}
+
+	ret = usb_function_deactivate(&uvc->func);
+	mutex_unlock(&uvc->lock);
+	if (ret < 0)
 		uvcg_info(&uvc->func, "UVC disconnect failed with %d\n", ret);
 }
 
@@ -411,6 +419,41 @@ static ssize_t function_name_show(struct device *dev,
 
 static DEVICE_ATTR_RO(function_name);
 
+static void uvc_release(struct kref *ref)
+{
+	kfree(container_of(ref, struct uvc_device, ref));
+}
+
+void uvc_device_put(struct uvc_device *uvc)
+{
+	kref_put(&uvc->ref, uvc_release);
+}
+
+static void uvc_vdev_release(struct video_device *vdev)
+{
+	struct uvc_device *uvc = video_get_drvdata(vdev);
+	bool put;
+
+	/*
+	 * Clear vdev_ref_held under the lock that uvc_function_bind() checks
+	 * it with: a bind that sees it clear may reuse the video_device.
+	 */
+	mutex_lock(&uvc->lock);
+	/* Signal uvc_unbind() that the video device has been released */
+	if (uvc->vdev_release_done)
+		complete(uvc->vdev_release_done);
+	put = uvc->vdev_ref_held;
+	uvc->vdev_ref_held = false;
+	mutex_unlock(&uvc->lock);
+
+	/*
+	 * Last access to uvc from the node: this may be a release that runs
+	 * after uvc_unbind() gave up waiting, so uvc must stay valid until here.
+	 */
+	if (put)
+		uvc_device_put(uvc);
+}
+
 static int
 uvc_register_video(struct uvc_device *uvc)
 {
@@ -418,10 +461,11 @@ uvc_register_video(struct uvc_device *uvc)
 	int ret;
 
 	/* TODO reference counting. */
+	memset(&uvc->vdev, 0, sizeof(uvc->vdev));
 	uvc->vdev.v4l2_dev = &uvc->v4l2_dev;
 	uvc->vdev.fops = &uvc_v4l2_fops;
 	uvc->vdev.ioctl_ops = &uvc_v4l2_ioctl_ops;
-	uvc->vdev.release = video_device_release_empty;
+	uvc->vdev.release = uvc_vdev_release;
 	uvc->vdev.vfl_dir = VFL_DIR_TX;
 	uvc->vdev.lock = &uvc->video.mutex;
 	uvc->vdev.device_caps = V4L2_CAP_VIDEO_OUTPUT | V4L2_CAP_STREAMING;
@@ -432,6 +476,10 @@ uvc_register_video(struct uvc_device *uvc)
 	ret = video_register_device(&uvc->vdev, VFL_TYPE_GRABBER, -1);
 	if (ret < 0)
 		return ret;
+
+	/* dropped by uvc_vdev_release(), which runs once for a registered node */
+	kref_get(&uvc->ref);
+	uvc->vdev_ref_held = true;
 
 	ret = device_create_file(&uvc->vdev.dev, &dev_attr_function_name);
 	if (ret < 0) {
@@ -595,6 +643,36 @@ uvc_function_bind(struct usb_configuration *c, struct usb_function *f)
 	int ret = -EINVAL;
 
 	uvcg_info(f, "%s()\n", __func__);
+	mutex_lock(&uvc->lock);
+	/*
+	 * configfs reuses this struct uvc_device across a UDC unbind and bind.
+	 * A node that is still open after the bounded wait in uvc_unbind()
+	 * owns the video_device, which uvc_register_video() would clear.
+	 */
+	if (uvc->vdev_ref_held) {
+		mutex_unlock(&uvc->lock);
+		uvcg_err(f, "previous video node still open, cannot bind\n");
+		/*
+		 * usb_add_function() deactivated the gadget before calling
+		 * bind and does not undo that when bind fails.
+		 */
+		if (f->bind_deactivated)
+			usb_function_activate(f);
+		return -EBUSY;
+	}
+	/*
+	 * Requests of a timed out stop are still out: a late completion may
+	 * run while uvcg_video_init() re-initializes the locks and lists.
+	 */
+	if (READ_ONCE(uvc->video.leaked)) {
+		mutex_unlock(&uvc->lock);
+		uvcg_err(f, "requests of the previous stream still queued, cannot bind\n");
+		if (f->bind_deactivated)
+			usb_function_activate(f);
+		return -EBUSY;
+	}
+	uvc->func_unbound = false;
+	mutex_unlock(&uvc->lock);
 
 	opts = fi_to_f_uvc_opts(f->fi);
 	/* Sanity check the streaming endpoint module parameters.
@@ -880,20 +958,74 @@ static void uvc_free(struct usb_function *f)
 	struct uvc_device *uvc = to_uvc(f);
 	struct f_uvc_opts *opts = container_of(f->fi, struct f_uvc_opts,
 					       func_inst);
+	config_item_put(&uvc->header->item);
 	--opts->refcnt;
-	kfree(uvc);
+	uvc_device_put(uvc);
 }
 
 static void uvc_unbind(struct usb_configuration *c, struct usb_function *f)
 {
+	DECLARE_COMPLETION_ONSTACK(vdev_release_done);
 	struct usb_composite_dev *cdev = c->cdev;
 	struct uvc_device *uvc = to_uvc(f);
+	long wait_ret = 1;
+	bool connected, timed_out;
 
 	uvcg_info(f, "%s\n", __func__);
+	mutex_lock(&uvc->lock);
+	uvc->func_unbound = true;
+	uvc->vdev_release_done = &vdev_release_done;
+	connected = uvc->func_connected;
+	mutex_unlock(&uvc->lock);
+
+	/* If we know we're connected via v4l2, then there should be a cleanup
+	 * of the device from userspace either via UVC_EVENT_DISCONNECT or
+	 * though the video device removal uevent. Allow some time for the
+	 * application to close out before things get deleted.
+	 */
+	if (connected) {
+		uvcg_dbg(f, "waiting for clean disconnect\n");
+		wait_ret = wait_event_interruptible_timeout(uvc->func_connected_queue,
+				uvc->func_connected == false, msecs_to_jiffies(500));
+		uvcg_dbg(f, "done waiting with ret: %ld\n", wait_ret);
+	}
 
 	device_remove_file(&uvc->vdev.dev, &dev_attr_function_name);
 	video_unregister_device(&uvc->vdev);
 	v4l2_device_unregister(&uvc->v4l2_dev);
+
+	mutex_lock(&uvc->lock);
+	connected = uvc->func_connected;
+	mutex_unlock(&uvc->lock);
+
+	if (connected) {
+		/* Wait for the release to occur to ensure there are no longer any
+		 * pending operations that may cause panics when resources are cleaned
+		 * up.
+		 */
+		uvcg_warn(f, "%s no clean disconnect, wait for release\n", __func__);
+		wait_ret = wait_event_interruptible_timeout(uvc->func_connected_queue,
+				uvc->func_connected == false, msecs_to_jiffies(1000));
+		uvcg_dbg(f, "done waiting for release with ret: %ld\n", wait_ret);
+	}
+
+	/*
+	 * Wait for the video device to be released, but not forever: a hung
+	 * application would block the UDC write (gi->lock, udc_lock) for good.
+	 * On timeout the late release finds vdev_release_done cleared and only
+	 * drops its reference on uvc; the ioctls of the open file return
+	 * -ENODEV because the node is unregistered.
+	 */
+	timed_out = !wait_for_completion_timeout(&vdev_release_done,
+						 msecs_to_jiffies(5000));
+	mutex_lock(&uvc->lock);
+	if (timed_out)
+		timed_out = !try_wait_for_completion(&vdev_release_done);
+	uvc->vdev_release_done = NULL;
+	mutex_unlock(&uvc->lock);
+	if (timed_out)
+		uvcg_warn(f, "%s: video node still open after 5 s, not waiting for its release\n",
+			  __func__);
 
 	usb_ep_free_request(cdev->gadget->ep0, uvc->control_req);
 	kfree(uvc->control_buf);
@@ -906,13 +1038,18 @@ static struct usb_function *uvc_alloc(struct usb_function_instance *fi)
 	struct uvc_device *uvc;
 	struct f_uvc_opts *opts;
 	struct uvc_descriptor_header **strm_cls;
+	struct config_item *streaming, *header, *h;
 
 	uvc = kzalloc(sizeof(*uvc), GFP_KERNEL);
 	if (uvc == NULL)
 		return ERR_PTR(-ENOMEM);
 
+	kref_init(&uvc->ref);
 	mutex_init(&uvc->video.mutex);
+	mutex_init(&uvc->lock);
+	uvc->func_unbound = true;
 	uvc->state = UVC_STATE_DISCONNECTED;
+	init_waitqueue_head(&uvc->func_connected_queue);
 	opts = fi_to_f_uvc_opts(fi);
 
 	mutex_lock(&opts->lock);
@@ -937,6 +1074,29 @@ static struct usb_function *uvc_alloc(struct usb_function_instance *fi)
 	uvc->desc.fs_streaming = opts->fs_streaming;
 	uvc->desc.hs_streaming = opts->hs_streaming;
 	uvc->desc.ss_streaming = opts->ss_streaming;
+
+	streaming = config_group_find_item(&opts->func_inst.group, "streaming");
+	if (!streaming)
+		goto err_config;
+
+	header = config_group_find_item(to_config_group(streaming), "header");
+	config_item_put(streaming);
+	if (!header)
+		goto err_config;
+
+	h = config_group_find_item(to_config_group(header), "h");
+	config_item_put(header);
+	if (!h)
+		goto err_config;
+
+	uvc->header = to_uvcg_streaming_header(h);
+	if (!uvc->header->linked) {
+		mutex_unlock(&opts->lock);
+		config_item_put(h);
+		kfree(uvc);
+		return ERR_PTR(-EBUSY);
+	}
+
 	++opts->refcnt;
 	mutex_unlock(&opts->lock);
 
@@ -952,6 +1112,11 @@ static struct usb_function *uvc_alloc(struct usb_function_instance *fi)
 	uvc->func.bind_deactivated = true;
 
 	return &uvc->func;
+
+err_config:
+	mutex_unlock(&opts->lock);
+	kfree(uvc);
+	return ERR_PTR(-ENOENT);
 }
 
 DECLARE_USB_FUNCTION_INIT(uvc, uvc_alloc_inst, uvc_alloc);
